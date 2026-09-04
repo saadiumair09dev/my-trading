@@ -368,10 +368,27 @@ _DEFAULTS = {
     "signals_log": [], "prev_sig": {}, "news_seen": set(),
     "sound_queue": [], "sound_id": 0, "alert_log": [],
     "prev_prices": {}, "veto_log": [], "fail_log": [],
+    "ml_daily_log": [], "_cur_mode": "Balanced",
+    "dhan_blackout_until": 0,
+    "_sig_log_date": datetime.now(IST).strftime("%Y-%m-%d"),
 }
 for k, v in _DEFAULTS.items():
     if k not in st.session_state:
         st.session_state[k] = v
+
+# Signal log persists across Streamlit refreshes automatically via session_state.
+# Only reset on a new trading day (manual or midnight).
+_today_str = datetime.now(IST).strftime("%Y-%m-%d")
+if st.session_state.get("_sig_log_date","") != _today_str:
+    # New calendar day: carry forward unevaluated signals, clear old
+    st.session_state["_sig_log_date"] = _today_str
+    # Keep unevaluated signals for continuity; clear old evaluated ones older than 1hr
+    _now_ts = datetime.now(IST)
+    st.session_state["signals_log"] = [
+        l for l in st.session_state["signals_log"]
+        if not l.get("evaluated") or
+        (_now_ts - l.get("log_dt", _now_ts)).total_seconds() < 3600
+    ]
 
 # ════════════════════════════════════════════════════════════
 #  MASTER CSS
@@ -558,6 +575,58 @@ div[data-testid="stNumberInput"] label,
 div[data-testid="stSelectbox"] label{color:#7ab0cc!important}
 input[type="number"]{background:#030c1a!important;color:#e0f0ff!important;border-color:#3d6090!important}
 </style>
+
+<script>
+// ── GLOBAL SPEECH LISTENER — receives postMessage from iframe children ──
+(function(){
+  if(window._ee_speech_ready) return;
+  window._ee_speech_ready = true;
+  window.addEventListener('message', function(e){
+    if(!e.data||e.data.type!=='ee_speak') return;
+    var synth=window.speechSynthesis;
+    if(!synth) return;
+    synth.cancel();
+    var u=new SpeechSynthesisUtterance(e.data.text);
+    u.lang='en-IN'; u.rate=0.85; u.pitch=1.1; u.volume=1.0;
+    var voices=synth.getVoices();
+    var v=voices.find(function(v){return v.lang.startsWith('en')&&v.name.indexOf('Google')>=0;});
+    if(v) u.voice=v;
+    synth.speak(u);
+  });
+})();
+
+// ── MOUSE TRAIL ──────────────────────────────────────────────
+(function(){
+  if(window._ee_trail) return;
+  window._ee_trail = true;
+  var N=12, dots=[], colors=['#00d463','#3d9be9','#ffb700','#ff3d3d','#cc44ff','#55ccff'];
+  var style=document.createElement('style');
+  style.textContent='.ee-dot{position:fixed;border-radius:50%;pointer-events:none;z-index:99999;transition:opacity .5s;mix-blend-mode:screen}';
+  document.head.appendChild(style);
+  for(var i=0;i<N;i++){
+    var d=document.createElement('div');
+    d.className='ee-dot';
+    var sz=(N-i)*3+4;
+    d.style.cssText='width:'+sz+'px;height:'+sz+'px;background:'+colors[i%colors.length]+';opacity:0;left:-99px;top:-99px';
+    document.body.appendChild(d);
+    dots.push({el:d,x:-99,y:-99});
+  }
+  var mx=-99,my=-99;
+  document.addEventListener('mousemove',function(e){mx=e.clientX;my=e.clientY;});
+  function animate(){
+    for(var i=N-1;i>=1;i--){dots[i].x+=(dots[i-1].x-dots[i].x)*0.35;dots[i].y+=(dots[i-1].y-dots[i].y)*0.35;}
+    dots[0].x=mx; dots[0].y=my;
+    for(var i=0;i<N;i++){
+      var op=1-(i/N)*0.85;
+      dots[i].el.style.opacity=op;
+      dots[i].el.style.left=(dots[i].x-dots[i].el.offsetWidth/2)+'px';
+      dots[i].el.style.top=(dots[i].y-dots[i].el.offsetHeight/2)+'px';
+    }
+    requestAnimationFrame(animate);
+  }
+  requestAnimationFrame(animate);
+})();
+</script>
 """)
 
 
@@ -581,15 +650,15 @@ SOUND_DEFS = {
     "eco_high":  ([440,550,660,770],  "sine",     0.28, 0.11),
 }
 _TTS = {
-    "buy":       "Buy signal",
-    "sell":      "Sell signal",
+    "buy":       "BUY",           # Short, clear voice commands
+    "sell":      "SELL",
     "wait":      "Wait",
     "spike":     "Price spike alert",
     "fall":      "Price fall alert",
     "vix":       "High VIX warning",
     "news_bull": "Bullish news",
     "news_bear": "Bearish news",
-    "eco_high":  "High impact event",
+    "eco_high":  "High impact economic event",
 }
 
 def _make_wav(freqs, wave, vol, dur, sr=22050):
@@ -619,15 +688,40 @@ def _sound_b64(name: str) -> str:
     return base64.b64encode(_make_wav(freqs, wave, vol, dur)).decode()
 
 def _speak(text: str):
-    """Inject TTS via browser Web Speech API."""
-    safe = text.replace("'","").replace('"',"")
+    """
+    Browser TTS via Web Speech API.
+    st.html() runs in a sandboxed iframe, so we use postMessage to reach the
+    top window where speechSynthesis is available.
+    The listener is installed once in the global CSS block.
+    """
+    safe = text.replace("'","").replace('"',"").replace("`","")
     st.html(f"""<script>
 (function(){{
-  if(!window.speechSynthesis) return;
-  window.speechSynthesis.cancel();
-  var u=new SpeechSynthesisUtterance('{safe}');
-  u.lang='en-IN'; u.rate=0.88; u.pitch=1.1; u.volume=1.0;
-  window.speechSynthesis.speak(u);
+  // Try direct (same-origin) then postMessage fallback
+  function doSpeak(){{
+    var synth = window.speechSynthesis || (window.parent && window.parent.speechSynthesis);
+    if(synth){{
+      synth.cancel();
+      var u=new SpeechSynthesisUtterance('{safe}');
+      u.lang='en-IN'; u.rate=0.85; u.pitch=1.1; u.volume=1.0;
+      // Pick a voice if available
+      var voices=synth.getVoices();
+      var v=voices.find(function(v){{return v.lang.startsWith('en')&&v.name.indexOf('Google')>=0;}});
+      if(v) u.voice=v;
+      synth.speak(u);
+    }} else {{
+      // postMessage to parent frame
+      window.parent.postMessage({{type:'ee_speak',text:'{safe}'}},'*');
+    }}
+  }}
+  if(window.speechSynthesis && window.speechSynthesis.getVoices().length>0){{
+    doSpeak();
+  }} else if(window.speechSynthesis){{
+    window.speechSynthesis.onvoiceschanged=doSpeak;
+    setTimeout(doSpeak,500);
+  }} else {{
+    window.parent.postMessage({{type:'ee_speak',text:'{safe}'}},'*');
+  }}
 }})();
 </script>""")
 
@@ -737,6 +831,7 @@ def _stooq_fetch(sym: str):
         "GC=F":     "GC.F",
         "CL=F":     "CL.F",
         "NQ=F":     "NQ.F",
+        "CRUDE.MCX": "CL.F",   # MCX Crude falls back to NYMEX price for display
     }
     stooq_sym = _STOOQ.get(sym)
     if not stooq_sym:
@@ -2395,7 +2490,7 @@ def sl_calc_section():
         {'✅ Good R:R ≥1:2 — safe to proceed' if rr>=2 else '⚠️ R:R below 1:2 — widen target or skip trade'}<br>
         {'🔴 Risk >10K — reduce qty or skip!' if risk>10000 else ('🟡 Risk >5K — watch sizing' if risk>5000 else '✅ Risk within safe range')}<br>
         <span style="color:#6a90aa;font-size:11px">💡 OI-based SL: Use max Put OI strike as BUY SL | max Call OI strike as SELL SL (see OI+Pivot tab)</span>
-    </div>""")
+    </div>""", unsafe_allow_html=True)
 
 
 # ════════════════════════════════════════════════════════════
@@ -2421,8 +2516,7 @@ def report_section():
         with col: st.html(f'<div class="rm"><div class="rv" style="color:{c}">{v}</div><div class="rl">{l}</div></div>')
 
     if logs:
-        st.markdown("#### 📋 Signal Log")
-        st.caption("Auto-evaluated 15 min after signal fires — PASS = price moved in predicted direction.")
+        st.html('<div style="font-size:15px;font-weight:700;color:#3d9be9;letter-spacing:1px;margin:8px 0 2px;font-family:Share Tech Mono">📋 SIGNAL LOG</div><div style="font-size:10px;color:#5a8aaa;margin-bottom:4px">Auto-evaluated 15 min after signal fires — PASS = price moved in predicted direction.</div>')
         rows = []
         for l in logs:
             rows.append({
@@ -2442,8 +2536,7 @@ def report_section():
 
     # ── FAIL LOG ─────────────────────────────────────────────
     st.html('<div style="height:1px;background:#0d3060;margin:10px 0 6px"></div>')
-    st.markdown("#### 📉 Signal Failure Analysis")
-    st.caption("Patterns that caused signal failures — use these to adjust your trading setup.")
+    st.html('<div style="font-size:15px;font-weight:700;color:#ff5555;letter-spacing:1px;margin:10px 0 2px;font-family:Share Tech Mono">📉 SIGNAL FAILURE ANALYSIS</div><div style="font-size:10px;color:#5a8aaa;margin-bottom:4px">Patterns that caused signal failures — use these to adjust your trading setup.</div>')
     fail_log = st.session_state.fail_log
     if fail_log:
         for fl in reversed(fail_log[-10:]):
@@ -2485,8 +2578,7 @@ def report_section():
 
     # ── ML DAILY LEARNING LOG ────────────────────────────────
     st.html('<div style="height:1px;background:#0d3060;margin:10px 0 6px"></div>')
-    st.markdown("#### 🤖 ML Daily Learning Log — RF+GB Ensemble")
-    st.caption("RandomForest + GradientBoosting ensemble trains on session 1-min candle data. 15 features including MACD, Stochastic, ADX.")
+    st.html('<div style="font-size:15px;font-weight:700;color:#55ccff;letter-spacing:1px;margin:10px 0 2px;font-family:Share Tech Mono">🤖 ML DAILY LEARNING LOG — RF+GB ENSEMBLE</div><div style="font-size:10px;color:#5a8aaa;margin-bottom:4px">RandomForest + GradientBoosting trains on 1-min candle data. 15 features: MACD, Stochastic, ATR, ADX, EMA, RSI and more.</div>')
     ml_log = st.session_state.get("ml_daily_log", [])
     if ml_log:
         import pandas as _pdml
@@ -2727,7 +2819,7 @@ with t1:
     with mc13[8]:  st.html(_top_mc("🇬🇧","FTSE FUT",   get_q("^FTSE")))
     with mc13[9]:  st.html(_top_mc("🥇","GOLD",        get_q("GC=F")))
     with mc13[10]: st.html(_top_mc("🥈","SILVER",      get_q("SI=F")))
-    with mc13[11]: st.html(_top_mc("🛢️","CRUDE",       get_q("CL=F")))
+    with mc13[11]: st.html(_top_mc("🛢️","MCX CRUDE",   get_q("CRUDE.MCX") or get_q("CL=F")))
     with mc13[12]: st.html(_top_mc("💱","USD/INR",     get_q("USDINR=X")))
 
     st.html('<div style="height:4px;border-bottom:1px solid #0d2040;margin:4px 0 6px"></div>')
@@ -2824,7 +2916,7 @@ with t1:
     qc1 = st.columns(4)
     for (sym,nm,ico,inr),col in zip([
         ("GC=F","GOLD $/oz","🥇",False),("SI=F","SILVER $/oz","🥈",False),
-        ("CL=F","CRUDE $/bbl","🛢️",False),("NG=F","NAT GAS","⚡",False),
+        ("CRUDE.MCX","MCX CRUDE ₹","🛢️",True),("NG=F","NAT GAS","⚡",False),
     ],qc1):
         with col: st.html(_mini(ico,nm,get_q(sym),inr))
 
@@ -2887,7 +2979,7 @@ with t3:
         ("🌏 ASIAN — FUTURES",[("NIY=F","NIKKEI Fut","🇯🇵",False),("NKD=F","NIKKEI SGX","🇸🇬",False),("^NSEI","SGX NIFTY","🇮🇳",False),("ES=F","S&P Fut","🌏",False)]),
         ("🇪🇺 EUROPEAN — SPOT",[("^GDAXI","DAX 40","🇩🇪",False),("^FTSE","FTSE 100","🇬🇧",False),("^FCHI","CAC 40","🇫🇷",False),("^STOXX50E","Euro Stoxx","🇪🇺",False)]),
         ("🇪🇺 EUROPEAN — FUTURES",[("^GDAXI","DAX","🇩🇪",False),("^FTSE","FTSE 100","🇬🇧",False),("^FCHI","CAC 40","🇫🇷",False),("^STOXX50E","EuroStoxx","🇪🇺",False)]),
-        ("💰 COMMODITIES",[("GC=F","GOLD $/oz","🥇",False),("SI=F","SILVER $/oz","🥈",False),("CL=F","CRUDE $/bbl","🛢️",False),("NG=F","NAT GAS","⚡",False)]),
+        ("💰 COMMODITIES",[("GC=F","GOLD $/oz","🥇",False),("CRUDE.MCX","MCX CRUDE ₹","🛢️",True),("CL=F","CRUDE $/bbl","🛢️",False),("NG=F","NAT GAS","⚡",False)]),
         ("💱 FOREX vs INR",[("USDINR=X","USD/INR","🇺🇸",True),("EURINR=X","EUR/INR","🇪🇺",True),("GBPINR=X","GBP/INR","🇬🇧",True),("JPYINR=X","JPY/INR","🇯🇵",True)]),
     ]:
         st.html(f'<span class="slbl">{lbl}</span>')
@@ -2900,8 +2992,24 @@ with t3:
 with t4:
     nc,sc2 = st.columns([3,1])
     all_news = live_news if live_news else NEWS_STATIC
+
+    # Filter: keep only news from last 7 days
+    _now_ist   = datetime.now(IST)
+    _7d_cutoff = _now_ist.replace(hour=0,minute=0,second=0) - pd.Timedelta(days=7)
+    def _news_age_ok(n):
+        # Try to parse date from news item
+        raw_dt = n.get("published_dt") or n.get("time","")
+        try:
+            if isinstance(raw_dt, datetime):
+                return raw_dt.replace(tzinfo=IST) if raw_dt.tzinfo is None else raw_dt >= _7d_cutoff
+        except Exception:
+            pass
+        return True  # keep if we can't parse date
+
+    all_news = [n for n in all_news if _news_age_ok(n)]
+
     with nc:
-        st.html('<span class="slbl">📰 LIVE NEWS — 🟢 GREEN=FAYDA (BUY) | 🔴 RED=NUQSAAN (AVOID/SELL) | 🔵 NEUTRAL</span>')
+        st.html('<span class="slbl">📰 LIVE NEWS — 🟢 GREEN=BULLISH (BUY) | 🔴 RED=BEARISH (AVOID/SELL) | 🔵 NEUTRAL | Old news auto-removed after 7 days</span>')
         new_bull = new_bear = 0
         for n in all_news:
             uid  = n.get("id","")
@@ -2912,8 +3020,17 @@ with t4:
                 if sent=="bull": new_bull+=1
                 elif sent=="bear": new_bear+=1
             nc2  = {"bull":"#00d463","bear":"#ff3d3d","neu":"#3d9be9"}[sent]
-            lbl2 = {"bull":"🟢 BULLISH — FAYDA","bear":"🔴 BEARISH — NUQSAAN","neu":"🔵 NEUTRAL"}[sent]
-            st.html(f'<a href="{n.get("link","#")}" target="_blank" style="text-decoration:none"><div class="ni ni-{sent}"><div class="ni-meta">{n.get("time","—")} | {n.get("src","")} &nbsp;<span style="background:{nc2}22;color:{nc2};padding:1px 7px;border-radius:2px;font-size:9px;font-weight:700">{lbl2}</span></div><div class="ni-title">{n.get("title","")}</div><div style="font-size:10px;color:#5a8aaa;margin-top:2px">👆 Tap to read full article →</div></div></a>')
+            lbl2 = {"bull":"🟢 BULLISH — BUY ZONE","bear":"🔴 BEARISH — CAUTION","neu":"🔵 NEUTRAL"}[sent]
+            # Show date + time — try to get full timestamp
+            raw_time = n.get("published_dt") or n.get("time","")
+            if isinstance(raw_time, datetime):
+                display_dt = raw_time.strftime("%d %b %Y  %H:%M")
+            elif isinstance(raw_time, str) and len(raw_time) > 8:
+                display_dt = raw_time  # already formatted
+            else:
+                display_dt = f"{_now_ist.strftime('%d %b %Y')}  {raw_time}" if raw_time else _now_ist.strftime("%d %b %Y  %H:%M")
+
+            st.html(f'<a href="{n.get("link","#")}" target="_blank" style="text-decoration:none"><div class="ni ni-{sent}"><div class="ni-meta">{display_dt} | {n.get("src","")} &nbsp;<span style="background:{nc2}22;color:{nc2};padding:1px 7px;border-radius:2px;font-size:9px;font-weight:700">{lbl2}</span></div><div class="ni-title">{n.get("title","")}</div><div style="font-size:10px;color:#5a8aaa;margin-top:2px">👆 Tap to read full article →</div></div></a>')
         if not all_news:
             st.info("📡 Fetching live news… (Check internet connection)")
         if new_bull>0: _queue("news_bull")
@@ -3025,7 +3142,7 @@ with t6:
             </div>
             <div class="oi-bar-wrap"><div class="oi-bar" style="width:{min(95,max(5,pcr*50)):.0f}%;background:{pc4}"></div></div>
             <div style="text-align:center;font-size:13px;font-weight:900;color:{pc4};margin-top:4px;font-family:Share Tech Mono">PCR: {pcr:.2f} — {pl4}</div>
-        </div>""")
+        </div>""", unsafe_allow_html=True)
 
         # Top strikes
         top_c = sorted(oi_strikes, key=lambda x: x["cOI"], reverse=True)[:4]
